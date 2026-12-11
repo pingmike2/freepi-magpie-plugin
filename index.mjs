@@ -27,7 +27,44 @@ const PROVIDER = "freepi"
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 const BASE = "https://api.freepi.ai/v1"
 const ORIGIN = "https://api.freepi.ai"
-const CLIENT_VERSION = "0.6.35";
+// The upstream forces an update by refusing every request whose
+// x-client-version is below the `min` its /client-version names (HTTP 426,
+// before routing, so all models die at once). A pinned number goes stale
+// silently, so the pin is calibrated from that endpoint: once at load and
+// every 12 hours, and again the moment a 426 comes back. Everything reads
+// through clientVersion(), so a bump applies to the very next request.
+let pinnedVersion = "0.6.35"
+function clientVersion() {
+  return pinnedVersion
+}
+function compareVersions(a, b) {
+  const pa = String(a).split(".").map(Number)
+  const pb = String(b).split(".").map(Number)
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0)
+    if (d) return d
+  }
+  return 0
+}
+// min is the gate, latest is what the vendor ships; follow whichever is
+// ahead of us, never behind
+function calibrateClientVersion(body) {
+  const { min, latest } = body ?? {}
+  if (typeof latest === "string" && compareVersions(latest, pinnedVersion) > 0) pinnedVersion = latest
+  if (typeof min === "string" && compareVersions(min, pinnedVersion) > 0) pinnedVersion = min
+  return pinnedVersion
+}
+async function readVersionGate(token) {
+  try {
+    const res = await fetch(`${ORIGIN}/client-version`, {
+      headers: fingerprintHeaders(token ? { authorization: `Bearer ${token}` } : {}),
+    })
+    if (!res.ok) return null
+    return calibrateClientVersion(await res.json())
+  } catch {
+    return null
+  }
+}
 
 // what the 0.6.18 CLI sends on its ads requests: os / arch / locale /
 // timezone fingerprint headers (only /ads/next carries them upstream)
@@ -45,23 +82,39 @@ function fingerprintHeaders(extra) {
 // these are the ids it named on 2026-11-10, with the catalog's own usage
 // multiplier in the name so the list says what a model costs. The live
 // provider.models read replaces this list whenever /client-version answers.
+// What the CLI itself configures for every catalog model (provider.ts:
+// MAX_OUTPUT_TOKENS = 32768, UNKNOWN_MODEL_WINDOW = 262144; its 420000 is the
+// raw model window, not what the relay serves). Declaring half of it made
+// clients reserve half the output budget the CLI would.
+const LIMIT = { context: 200_000, output: 32_768 }
+
+// Effort-capable models honour reasoning_effort (verified 2026-12-11: glm
+// goes 0 chars of thinking at "low" to 207 at "high"); the rest think at a
+// fixed depth and get no picker.
+const EFFORT = new Set(["deepseek-v4.1-flash", "glm-5.3-flash"])
+const VARIANTS = {
+  low: { reasoningEffort: "low" },
+  medium: { reasoningEffort: "medium" },
+  high: { reasoningEffort: "high" },
+}
+
 const MODELS = [
-  ["particle", "Particle · ~1x", 128000, 16384],
-  ["glm-5.3-flash", "GLM 5.3 Flash · ~1.5x", 128000, 16384],
-  ["gpt-6-luna", "GPT-6 Luna · ~2x", 128000, 16384],
-  ["gpt-6-luna-flex", "GPT-6 Luna Flex · ~2x · slower", 128000, 16384],
-  ["mimo-v2.6-flash", "MiMo V2.6 Flash · ~2.8x", 128000, 16384],
-  ["qwen3.5-35b-darkbloom", "Qwen3.5 35B Darkbloom · ~2.9x", 128000, 16384],
-  ["deepseek-v4.1-flash", "DeepSeek V4.1 Flash · ~3x", 128000, 16384],
-  ["gpt-oss-120b-speed", "GPT-OSS 120B · ~3x", 128000, 16384],
-  ["muse-spark-1.3-contributor", "Muse Spark 1.3 Contributor (trains on your data) · ~2x", 128000, 16384],
+  ["particle", "Particle · ~1x", LIMIT.context, LIMIT.output],
+  ["glm-5.3-flash", "GLM 5.3 Flash · ~1.5x", LIMIT.context, LIMIT.output],
+  ["gpt-6-luna", "GPT-6 Luna · ~2x", LIMIT.context, LIMIT.output],
+  ["gpt-6-luna-flex", "GPT-6 Luna Flex · ~2x · slower", LIMIT.context, LIMIT.output],
+  ["mimo-v2.6-flash", "MiMo V2.6 Flash · ~2.8x", LIMIT.context, LIMIT.output],
+  ["qwen3.5-35b-darkbloom", "Qwen3.5 35B Darkbloom · ~2.9x", LIMIT.context, LIMIT.output],
+  ["deepseek-v4.1-flash", "DeepSeek V4.1 Flash · ~3x", LIMIT.context, LIMIT.output],
+  ["gpt-oss-120b-speed", "GPT-OSS 120B · ~3x", LIMIT.context, LIMIT.output],
+  ["muse-spark-1.3-contributor", "Muse Spark 1.3 Contributor (trains on your data) · ~2x", LIMIT.context, LIMIT.output],
   ["solar-pro-4", "Solar Pro 4 · ~0.6x (cheapest)", 32000, 8192],
-  ["laguna-s-2.1", "Laguna S 2.1 · free preview then ~1.8x", 128000, 16384],
-  ["deepseek-v4-pro", "DeepSeek V4 Pro · ~18x", 128000, 16384],
-  ["gpt-6.1-terra", "GPT-6.1 Terra · ~20x", 128000, 16384],
-  ["gpt-6.1-terra-flex", "GPT-6.1 Terra Flex · ~20x · slower", 128000, 16384],
-  ["gpt-6.1-sol-flex", "GPT-6.1 Sol Flex · ~41x", 128000, 16384],
-  ["kimi-k3.1-pro", "Kimi K3.1 Pro · daily limit · ~41x", 128000, 16384],
+  ["laguna-s-2.1", "Laguna S 2.1 · free preview then ~1.8x", LIMIT.context, LIMIT.output],
+  ["deepseek-v4-pro", "DeepSeek V4 Pro · ~18x", LIMIT.context, LIMIT.output],
+  ["gpt-6.1-terra", "GPT-6.1 Terra · ~20x", LIMIT.context, LIMIT.output],
+  ["gpt-6.1-terra-flex", "GPT-6.1 Terra Flex · ~20x · slower", LIMIT.context, LIMIT.output],
+  ["gpt-6.1-sol-flex", "GPT-6.1 Sol Flex · ~41x", LIMIT.context, LIMIT.output],
+  ["kimi-k3.1-pro", "Kimi K3.1 Pro · daily limit · ~41x", LIMIT.context, LIMIT.output],
 ]
 
 // auth can arrive in either shape: an api {key} from older installs or a
@@ -125,6 +178,7 @@ const modelOf = ([id, name, context, output]) => ({
   limit: { context, output },
   tool_call: true,
   reasoning: !NO_REASONING.has(id),
+  ...(EFFORT.has(id) ? { variants: VARIANTS } : {}),
 })
 
 // The waits between retries of a session gate, longest last: about nine
@@ -133,6 +187,41 @@ const RESET_WAITS = [250, 600, 1200, 2400]
 
 async function sleep(ms) {
   await new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+// One session id per install, kept on disk: the ad gate accounts impressions
+// against the session, so minting a new one on every restart looks like a
+// brand-new client each time (and the four CLI session slots never settle).
+// MAGPIE_FREEPI_DIR relocates it; an unwritable home falls back to memory.
+// The promise is what is cached: two concurrent first calls would otherwise
+// both miss the file and mint different ids, and the loser's id would be
+// used for requests while the file held the winner's.
+let sessionIdPromise = null
+function persistentSessionId() {
+  if (!sessionIdPromise) sessionIdPromise = loadSessionId().catch(() => crypto.randomUUID())
+  return sessionIdPromise
+}
+
+async function loadSessionId() {
+  try {
+    const fs = await import("node:fs")
+    const os = await import("node:os")
+    const path = await import("node:path")
+    const dir = process.env.MAGPIE_FREEPI_DIR || path.join(os.homedir(), ".magpie-freepi")
+    const file = path.join(dir, "session-id")
+    try {
+      const existing = fs.readFileSync(file, "utf8").trim()
+      if (existing) return existing
+    } catch {}
+    const id = crypto.randomUUID()
+    try {
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(file, id + "\n", { mode: 0o600 })
+    } catch {}
+    return id
+  } catch {
+    return crypto.randomUUID()
+  }
 }
 
 // magpie names a model "<provider>/<model>" (freepi/savant-1.4) and sends
@@ -196,19 +285,52 @@ function sessionGate(status, text) {
 }
 
 export const FreePIAuthPlugin = async () => {
-  // The CLI shows a banner ad before every foreground chat, and that is
-  // what keeps the account's ad window alive: one impression pair before
-  // each request, exactly like the CLI. A paused account answers 403
+  // keep the pin ahead of the forced-update gate without a restart: one
+  // anonymous read at load, then every 12 hours. Failures are swallowed and
+  // the timer never holds the host process open.
+  readVersionGate()
+  const versionTimer = setInterval(readVersionGate, 12 * 60 * 60 * 1000)
+  versionTimer.unref?.()
+  // the host may load this plugin again on reload; the old timer would
+  // otherwise keep firing for a factory nobody reads
+  globalThis[Symbol.for("magpie.freepi.versionTimer")]?.clear?.()
+  globalThis[Symbol.for("magpie.freepi.versionTimer")] = versionTimer
+  // The CLI shows a banner ad before a turn, and that is what keeps the
+  // account's ad window alive: one impression pair, fire-and-forget, like
+  // the CLI's own reportImpression. A paused account answers 403
   // ads_required until a fresh impression lands, and then stays unpaused
-  // for a while (verified 2026-11-10).
-  async function warmAds(token, sessionId, turnId) {
+  // for a while (verified 2026-11-10). Its banner refreshes at most once a
+  // minute (BANNER_MIN_REFRESH_MS) and never overlaps two of them; the gate
+  // only needs the account to have served an impression, not one per
+  // request — blocking on it put 0.6-1.5s in front of every call.
+  let lastAdAt = 0
+  let adInFlight = false
+  // force is the 403 ads_required path: the gate just said the window is
+  // empty, so waiting out the minute would only make the account wait with
+  // it. The slot is consumed only when an impression actually landed, so a
+  // failed warm-up does not buy the next request a stale minute.
+  async function warmAds(token, sessionId, turnId, force = false) {
+    if (adInFlight) return
+    if (!force && Date.now() - lastAdAt < 60_000) return
+    adInFlight = true
+    try {
+      const landed = await warmAdsNow(token, sessionId, turnId)
+      if (landed) lastAdAt = Date.now()
+    } finally {
+      adInFlight = false
+    }
+  }
+
+  async function warmAdsNow(token, sessionId, turnId) {
     try {
       const next = await fetch(`${ORIGIN}/ads/next?slot=banner`, {
         headers: { ...fingerprintHeaders({ authorization: `Bearer ${token}` }), "x-session-id": sessionId, "x-turn-id": turnId },
       })
-      if (!next.ok) return
-      const ad = await next.json()
-      if (!ad?.ad_id || !ad?.click_token) return
+      // the CLI treats 204 and any non-ok as "no ad this time"; a bare
+      // .json() on an empty body throws and loses the whole warm-up
+      if (next.status === 204 || !next.ok) return false
+      const ad = await next.json().catch(() => null)
+      if (!ad?.ad_id || !ad?.click_token) return false
       // the CLI fires the gravity impression pixel before POSTing; the
       // 0.6.19 gate checks that the session actually loaded the ad
       if (ad.imp_url?.includes("trygravity.")) {
@@ -219,6 +341,7 @@ export const FreePIAuthPlugin = async () => {
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "x-session-id": sessionId },
         body: JSON.stringify({ ad_id: ad.ad_id, click_token: ad.click_token, imp_fired: true }),
       })
+      return true
     } catch {
       // the warm-up is best-effort: the gate's 403 names itself, and the
       // request path answers it below when the impression didn't land
@@ -405,10 +528,10 @@ export const FreePIAuthPlugin = async () => {
             const auth = await getAuth()
             const token = tokenOf(auth)
             if (!token) return {}
-            // one session per loader lifetime, like one CLI session; the ads
-            // gate tracks impressions per session, so ads and chat must share
-            // this id instead of minting a fresh one per request
-            const sessionId = crypto.randomUUID()
+            // One stable lease per install, persisted: the ads gate accounts
+            // impressions against this id, and a fresh one on every restart
+            // reads as a new client each time (the CLI keeps its own in a file).
+            const sessionId = await persistentSessionId()
             return {
               baseURL: BASE,
               apiKey: token,
@@ -417,7 +540,11 @@ export const FreePIAuthPlugin = async () => {
                 // the gate keys the impression to the turn id, so a chat whose
                 // turn id differs from its impression still reads as ad-less
                 const turnId = crypto.randomUUID()
-                await warmAds(token, sessionId, turnId)
+                // The CLI draws a banner before the turn and reports it without
+                // waiting (reportImpression is fire-and-forget there too, and a
+                // banner refreshes at most once a minute). Blocking on it here
+                // put 0.6-1.5s in front of every request.
+                warmAds(token, sessionId, turnId).catch(() => {})
                 // a fresh request per attempt: the body is consumed by the
                 // send, and the gate retries need to send it again
                 const makeRequest = await bodyFactory(input, init)
@@ -428,26 +555,46 @@ export const FreePIAuthPlugin = async () => {
                     const h = new Headers(request.headers)
                     h.set("authorization", `Bearer ${token}`)
                     h.set("x-session-id", sessionId)
-                    h.set("x-client-version", CLIENT_VERSION)
+                    h.set("x-client-version", clientVersion())
                 // 0.6.19: one uuid per turn, the same one the impression above
                 // recorded; a fresh uuid here reads as a turn with no ad
                 h.set("x-turn-id", turnId)
                 return h
               })(),
             })
+            // a 426 is the forced-update gate: every model refuses at once
+            // because our pinned x-client-version fell behind the server's
+            // min. Recalibrate from /client-version and ask once more, so a
+            // vendor bump costs one wasted round trip instead of a dead
+            // provider until the plugin is reinstalled.
+            if (res.status === 426) {
+              const fresh = await readVersionGate(token)
+              if (fresh) {
+                res = await fetch(makeRequest(), {
+                  headers: (() => {
+                    const h = new Headers(request.headers)
+                    h.set("authorization", `Bearer ${token}`)
+                    h.set("x-session-id", sessionId)
+                    h.set("x-client-version", clientVersion())
+                    h.set("x-turn-id", turnId)
+                    return h
+                  })(),
+                })
+              }
+            }
             // the gates: an ads 403 warms again and asks once more; a
             // session gate resets and asks again through the waits
             for (let i = 0; i <= RESET_WAITS.length; i++) {
               if (res.status !== 403 && res.status !== 409 && res.status !== 429) break
               const text = await res.text()
               if (res.status === 403 && text.includes("ads_required")) {
-                await warmAds(token)
+                await warmAds(token, sessionId, turnId, true)
                 res = await fetch(makeRequest(), {
                   headers: (() => {
                     const h = new Headers(request.headers)
                     h.set("authorization", `Bearer ${token}`)
-                    h.set("x-session-id", crypto.randomUUID())
-                    h.set("x-client-version", CLIENT_VERSION)
+                    h.set("x-session-id", sessionId)
+                    h.set("x-client-version", clientVersion())
                     return h
                   })(),
                 })
@@ -462,8 +609,8 @@ export const FreePIAuthPlugin = async () => {
                 headers: (() => {
                   const h = new Headers(request.headers)
                   h.set("authorization", `Bearer ${token}`)
-                  h.set("x-session-id", crypto.randomUUID())
-                  h.set("x-client-version", CLIENT_VERSION)
+                  h.set("x-session-id", sessionId)
+                  h.set("x-client-version", clientVersion())
                   return h
                 })(),
               })
@@ -532,13 +679,16 @@ export const FreePIAuthPlugin = async () => {
             ...(base ?? {}),
             id,
             name,
-            limit: limit ?? base?.limit ?? { context: 128000, output: 16384 },
+            limit: limit ?? base?.limit ?? LIMIT,
             tool_call: base?.tool_call ?? true,
             // said per model from the same sample the static list uses;
             // the template above always carries reasoning (it is a shape
             // donor, "particle" thinks), so it must not decide for the
             // six models that don't think
             reasoning: !NO_REASONING.has(id),
+            // the template's own variants belong to "particle"; a model
+            // that takes an effort gets its own, the rest get none
+            variants: EFFORT.has(id) ? VARIANTS : {},
             api: { id, url: BASE, npm: "@ai-sdk/openai-compatible" },
           })
           return Object.fromEntries(list.map((m) => [m.id, shape(m.id, m.name ?? m.id)]))
