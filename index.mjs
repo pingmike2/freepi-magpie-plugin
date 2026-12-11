@@ -22,6 +22,9 @@
 // refill_at shows when the daily credits come back.
 
 const PROVIDER = "freepi"
+// the request body is only read to fix the model id, so a big body is
+// left alone rather than buffered
+const MAX_BODY_BYTES = 4 * 1024 * 1024
 const BASE = "https://api.freepi.ai/v1"
 const ORIGIN = "https://api.freepi.ai"
 const CLIENT_VERSION = "0.6.35";
@@ -113,6 +116,58 @@ const RESET_WAITS = [250, 600, 1200, 2400]
 
 async function sleep(ms) {
   await new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+// magpie names a model "<provider>/<model>" (freepi/savant-1.4) and sends
+// that id straight to the upstream. api.freepi.ai knows only the bare id;
+// an unknown id is answered with the pool default (particle-ai/particle-1)
+// instead of an error, so every freepi model silently became Particle-1
+// (verified 2026-12-11: freepi/savant-1.4 -> particle-ai/particle-1 while
+// savant-1.4 -> subq-savant-1.4). Strip our own provider prefix so the
+// upstream sees the model the user actually picked.
+//
+// The body is only read when it is plain text (a string), so the request can
+// be rebuilt for every attempt — a consumed body cannot be sent twice, and
+// the gate retries need the same body again.
+function stripProviderPrefix(bodyText) {
+  let parsed
+  try { parsed = JSON.parse(bodyText) } catch { return null }
+  const model = parsed?.model
+  if (typeof model !== "string") return null
+  const prefix = PROVIDER + "/"
+  if (!model.startsWith(prefix)) return null
+  parsed.model = model.slice(prefix.length)
+  return JSON.stringify(parsed)
+}
+
+async function bodyFactory(input, init) {
+  // merge headers: the request's own headers first, init's on top
+  const headersOf = () => {
+    const headers = new Headers(input instanceof Request ? input.headers : undefined)
+    if (init?.headers) {
+      const extra = new Headers(init.headers)
+      for (const [k, v] of extra.entries()) headers.set(k, v)
+    }
+    // the body may have changed, so the old length would lie to the upstream
+    headers.delete("content-length")
+    return headers
+  }
+  const make = (bodyText) => new Request(input, { ...(init ?? {}), body: bodyText, headers: headersOf() })
+  const plain = () => new Request(input, { ...(init ?? {}), headers: headersOf() })
+  let text = null
+  if (init && typeof init.body === "string") {
+    text = init.body
+  } else if (init && init.body) {
+    // a stream body: read it once here so every attempt can send it again
+    try { text = await new Response(init.body).text() } catch { return plain }
+  } else if (input instanceof Request) {
+    try { text = await input.clone().text() } catch { return plain }
+  }
+  if (typeof text !== "string" || !text) return plain
+  if (new TextEncoder().encode(text).byteLength > MAX_BODY_BYTES) return plain
+  const fixed = stripProviderPrefix(text)
+  if (fixed === null) return () => make(text)
+  return () => make(fixed)
 }
 
 // sessionGate says a refusal is the four-slots gate, whose fix is a reset
@@ -346,7 +401,10 @@ export const FreePIAuthPlugin = async () => {
                 // turn id differs from its impression still reads as ad-less
                 const turnId = crypto.randomUUID()
                 await warmAds(token, sessionId, turnId)
-                const request = new Request(input, init)
+                // a fresh request per attempt: the body is consumed by the
+                // send, and the gate retries need to send it again
+                const makeRequest = await bodyFactory(input, init)
+                const request = makeRequest()
                 if (request.method !== "POST") return fetch(request)
                 let res = await fetch(request, {
                   headers: (() => {
@@ -367,7 +425,7 @@ export const FreePIAuthPlugin = async () => {
               const text = await res.text()
               if (res.status === 403 && text.includes("ads_required")) {
                 await warmAds(token)
-                res = await fetch(request, {
+                res = await fetch(makeRequest(), {
                   headers: (() => {
                     const h = new Headers(request.headers)
                     h.set("authorization", `Bearer ${token}`)
@@ -383,7 +441,7 @@ export const FreePIAuthPlugin = async () => {
               }
               await resetFrees(token)
               await sleep(RESET_WAITS[i] * (0.75 + Math.random() * 0.5))
-              res = await fetch(request, {
+              res = await fetch(makeRequest(), {
                 headers: (() => {
                   const h = new Headers(request.headers)
                   h.set("authorization", `Bearer ${token}`)
