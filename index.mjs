@@ -82,11 +82,14 @@ function fingerprintHeaders(extra) {
 // these are the ids it named on 2026-11-10, with the catalog's own usage
 // multiplier in the name so the list says what a model costs. The live
 // provider.models read replaces this list whenever /client-version answers.
-// What the CLI itself configures for every catalog model (provider.ts:
-// MAX_OUTPUT_TOKENS = 32768, UNKNOWN_MODEL_WINDOW = 262144; its 420000 is the
-// raw model window, not what the relay serves). Declaring half of it made
-// clients reserve half the output budget the CLI would.
-const LIMIT = { context: 200_000, output: 32_768 }
+// What the CLI itself configures for every catalog model: CONTEXT_WINDOW =
+// 420000, MAX_OUTPUT_TOKENS = 32768. Measured against the live relay
+// (2026-12-12): it does not clamp at 200K as the reference project claimed —
+// savant-1.4 accepted 993657 prompt tokens and glm-5.3-flash 248408, and a
+// needle buried at 248K tokens came back correctly, so the context is really
+// usable, not silently truncated. The catalog exposes no per-model window, so
+// the CLI's own number is the most defensible declaration.
+const LIMIT = { context: 420_000, output: 32_768 }
 
 // Effort-capable models honour reasoning_effort (verified 2026-12-11: glm
 // goes 0 chars of thinking at "low" to 207 at "high"); the rest think at a
