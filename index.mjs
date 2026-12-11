@@ -102,11 +102,29 @@ function jwtShape(key) {
   return null
 }
 
+// The six catalog models that answer without a reasoning pass: sampled
+// 2026-12-11 with a one-word prompt, every other model returned
+// reasoning_content and these six returned none. The rest of the catalog
+// thinks before it answers, and that thinking is paid for out of
+// max_tokens — a client that doesn't know reserves too little, the whole
+// budget goes to thinking and the answer comes back empty (the upstream
+// says so itself: 502 "an empty reply … the whole output spent on
+// reasoning").
+const NO_REASONING = new Set([
+  "gemini-4-hydrogen",
+  "gemini-4-neon",
+  "gpt-6.2-astra",
+  "solar-mini-4",
+  "solar-pro-4",
+  "uncensored-1.2",
+])
+
 const modelOf = ([id, name, context, output]) => ({
   id,
   name,
   limit: { context, output },
   tool_call: true,
+  reasoning: !NO_REASONING.has(id),
 })
 
 // The waits between retries of a session gate, longest last: about nine
@@ -516,6 +534,11 @@ export const FreePIAuthPlugin = async () => {
             name,
             limit: limit ?? base?.limit ?? { context: 128000, output: 16384 },
             tool_call: base?.tool_call ?? true,
+            // said per model from the same sample the static list uses;
+            // the template above always carries reasoning (it is a shape
+            // donor, "particle" thinks), so it must not decide for the
+            // six models that don't think
+            reasoning: !NO_REASONING.has(id),
             api: { id, url: BASE, npm: "@ai-sdk/openai-compatible" },
           })
           return Object.fromEntries(list.map((m) => [m.id, shape(m.id, m.name ?? m.id)]))
