@@ -47,7 +47,6 @@ function fingerprintHeaders(extra) {
 // provider.models read replaces this list whenever /client-version answers.
 const MODELS = [
   ["particle", "Particle · ~1x", 128000, 16384],
-  ["deepseek-v4-flash", "DeepSeek V4 Flash · 1x", 128000, 16384],
   ["glm-5.3-flash", "GLM 5.3 Flash · ~1.5x", 128000, 16384],
   ["gpt-6-luna", "GPT-6 Luna · ~2x", 128000, 16384],
   ["gpt-6-luna-flex", "GPT-6 Luna Flex · ~2x · slower", 128000, 16384],
@@ -503,19 +502,23 @@ export const FreePIAuthPlugin = async () => {
           const cv = await res.json()
           const list = (cv.models ?? []).filter((m) => m && m.id && !m.unavailable)
           if (!list.length) return provider.models
-          const base = provider.models["deepseek-v4-flash"]
-          return Object.fromEntries(
-            list.map((m) => [
-              m.id,
-              {
-                ...(base ?? {}),
-                id: m.id,
-                name: m.name ?? m.id,
-                limit: (base?.limit) ?? { context: 128000, output: 16384 },
-                tool_call: true,
-              },
-            ]),
-          )
+          // the template is only a shape donor now (its own api id must not
+          // leak into the other models); "particle" is always in the catalog
+          const base = provider.models["particle"] ?? provider.models[Object.keys(provider.models)[0]]
+          // the shape every model shares; the api id is set per model below,
+          // because a shared template would make the client send one model's
+          // id for all of them (deepseek-v4-flash, a model the upstream
+          // catalog dropped — an unknown id is answered with the pool
+          // default, particle-ai/particle-1, so every model became Particle-1)
+          const shape = (id, name, limit) => ({
+            ...(base ?? {}),
+            id,
+            name,
+            limit: limit ?? base?.limit ?? { context: 128000, output: 16384 },
+            tool_call: base?.tool_call ?? true,
+            api: { id, url: BASE, npm: "@ai-sdk/openai-compatible" },
+          })
+          return Object.fromEntries(list.map((m) => [m.id, shape(m.id, m.name ?? m.id)]))
         } catch {
           return provider.models
         }
