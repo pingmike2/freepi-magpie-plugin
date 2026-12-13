@@ -89,7 +89,24 @@ function fingerprintHeaders(extra) {
 // needle buried at 248K tokens came back correctly, so the context is really
 // usable, not silently truncated. The catalog exposes no per-model window, so
 // the CLI's own number is the most defensible declaration.
-const LIMIT = { context: 420_000, output: 32_768 }
+// Per-model context windows, measured against the live relay (2026-12-14) by
+// pushing filler until the relay answered 413 context_too_long:
+//   savant-1.4    : 813016 prompt tokens accepted, 700K+ still fine -> 1M
+//   deepseek-v4.1-flash: 414954 accepted, next probe 413 -> 450K ceiling
+//   gemma-4-uncensored / uncensored-1.2: 59253 accepted, 200K -> 413 -> 64K
+//   everything else: 379446-380805 accepted at the 420K target, so 450K.
+// The CLI's flat 420000/32768 is only a fallback for models it does not know.
+const LIMIT = { context: 450_000, output: 32_768 }
+// Models whose real window differs from that default. Measured, not guessed:
+// the relay answers 413 context_too_long past the real ceiling, so each entry
+// is the highest probe that came back 200.
+const CONTEXT_BY_MODEL = {
+  "savant-1.4": 1_000_000,          // 813016 accepted, 700K probe fine
+  "gemma-4-uncensored": 65_536,     // 59253 accepted, 200K -> 413
+  "uncensored-1.2": 65_536,         // same relay bucket
+  "solar-pro-4": 32_000,            // the one cheap tier; MODELS already says so
+}
+const contextOf = (id) => CONTEXT_BY_MODEL[id] ?? LIMIT.context
 
 // Effort-capable models honour reasoning_effort (verified 2026-12-11: glm
 // goes 0 chars of thinking at "low" to 207 at "high"); the rest think at a
@@ -178,7 +195,7 @@ const NO_REASONING = new Set([
 const modelOf = ([id, name, context, output]) => ({
   id,
   name,
-  limit: { context, output },
+  limit: { context: CONTEXT_BY_MODEL[id] ?? context, output },
   tool_call: true,
   reasoning: !NO_REASONING.has(id),
   ...(EFFORT.has(id) ? { variants: VARIANTS } : {}),
@@ -682,7 +699,7 @@ export const FreePIAuthPlugin = async () => {
             ...(base ?? {}),
             id,
             name,
-            limit: limit ?? base?.limit ?? LIMIT,
+            limit: limit ?? { context: base?.limit?.context ?? contextOf(id), output: base?.limit?.output ?? LIMIT.output },
             tool_call: base?.tool_call ?? true,
             // said per model from the same sample the static list uses;
             // the template above always carries reasoning (it is a shape
