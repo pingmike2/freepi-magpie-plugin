@@ -643,6 +643,14 @@ export const FreePIAuthPlugin = async () => {
                     h.set("authorization", `Bearer ${token}`)
                     h.set("x-session-id", sessionId)
                     h.set("x-client-version", clientVersion())
+                // The relay appends a promo tail to the assistant text when the
+                // caller looks like an advertising surface: measured 2026-12-23
+                // through the freepi2api worker, a plain chat came back as the
+                // answer followed by "Using free-pi from another tool? Get your
+                // own API key at https://freepi.ai/dashboard/api". The CLI's own
+                // opt-out value for this header (AD_CONTEXT_OPT_OUT in 0.6.44)
+                // answers clean, so every upstream request now carries it.
+                h.set("x-ad-context", "none")
                 // 0.6.19: one uuid per turn, the same one the impression above
                 // recorded; a fresh uuid here reads as a turn with no ad
                 h.set("x-turn-id", turnId)
@@ -665,6 +673,14 @@ export const FreePIAuthPlugin = async () => {
                   h.set("authorization", `Bearer ${token}`)
                   h.set("x-session-id", sessionId)
                   h.set("x-client-version", clientVersion())
+                // The relay appends a promo tail to the assistant text when the
+                // caller looks like an advertising surface: measured 2026-12-23
+                // through the freepi2api worker, a plain chat came back as the
+                // answer followed by "Using free-pi from another tool? Get your
+                // own API key at https://freepi.ai/dashboard/api". The CLI's own
+                // opt-out value for this header (AD_CONTEXT_OPT_OUT in 0.6.44)
+                // answers clean, so every upstream request now carries it.
+                h.set("x-ad-context", "none")
                   h.set("x-turn-id", turnId)
                 }))
             }
@@ -679,6 +695,14 @@ export const FreePIAuthPlugin = async () => {
                     h.set("authorization", `Bearer ${token}`)
                     h.set("x-session-id", sessionId)
                     h.set("x-client-version", clientVersion())
+                // The relay appends a promo tail to the assistant text when the
+                // caller looks like an advertising surface: measured 2026-12-23
+                // through the freepi2api worker, a plain chat came back as the
+                // answer followed by "Using free-pi from another tool? Get your
+                // own API key at https://freepi.ai/dashboard/api". The CLI's own
+                // opt-out value for this header (AD_CONTEXT_OPT_OUT in 0.6.44)
+                // answers clean, so every upstream request now carries it.
+                h.set("x-ad-context", "none")
                   }))
                 continue
               }
@@ -691,6 +715,14 @@ export const FreePIAuthPlugin = async () => {
                   h.set("authorization", `Bearer ${token}`)
                   h.set("x-session-id", sessionId)
                   h.set("x-client-version", clientVersion())
+                // The relay appends a promo tail to the assistant text when the
+                // caller looks like an advertising surface: measured 2026-12-23
+                // through the freepi2api worker, a plain chat came back as the
+                // answer followed by "Using free-pi from another tool? Get your
+                // own API key at https://freepi.ai/dashboard/api". The CLI's own
+                // opt-out value for this header (AD_CONTEXT_OPT_OUT in 0.6.44)
+                // answers clean, so every upstream request now carries it.
+                h.set("x-ad-context", "none")
                 }))
             }
             return res
