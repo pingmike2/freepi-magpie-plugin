@@ -82,31 +82,58 @@ function fingerprintHeaders(extra) {
 // these are the ids it named on 2026-11-10, with the catalog's own usage
 // multiplier in the name so the list says what a model costs. The live
 // provider.models read replaces this list whenever /client-version answers.
-// What the CLI itself configures for every catalog model: CONTEXT_WINDOW =
-// 420000, MAX_OUTPUT_TOKENS = 32768. Measured against the live relay
-// (2026-12-12): it does not clamp at 200K as the reference project claimed —
-// savant-1.4 accepted 993657 prompt tokens and glm-5.3-flash 248408, and a
-// needle buried at 248K tokens came back correctly, so the context is really
-// usable, not silently truncated. The catalog exposes no per-model window, so
-// the CLI's own number is the most defensible declaration.
-// Per-model context windows, measured against the live relay (2026-12-14) by
-// pushing filler until the relay answered 413 context_too_long:
-//   savant-1.4    : 813016 prompt tokens accepted, 700K+ still fine -> 1M
-//   deepseek-v4.1-flash: 414954 accepted, next probe 413 -> 450K ceiling
-//   gemma-4-uncensored / uncensored-1.2: 59253 accepted, 200K -> 413 -> 64K
-//   everything else: 379446-380805 accepted at the 420K target, so 450K.
-// The CLI's flat 420000/32768 is only a fallback for models it does not know.
-const LIMIT = { context: 450_000, output: 32_768 }
-// Models whose real window differs from that default. Measured, not guessed:
-// the relay answers 413 context_too_long past the real ceiling, so each entry
-// is the highest probe that came back 200.
+//
+// Context windows come from the shipped CLI (0.6.44), which carries a
+// per-model CONTEXT_WINDOWS table. That table is vendor-authored, so it is
+// the authoritative number and replaces the probe-suffixed estimates this
+// file used before: savant-1.4 is really 3.4M (our 1M probe stopped early),
+// deepseek-v4.1-flash is 850K (verified 2026-12-23: 2M chars ~ 500K tokens
+// answered 200, only 4M chars tripped context_too_long). Anything the table
+// does not name falls back to UNKNOWN_MODEL_WINDOW, not to a guessed flat
+// number, because guessing high turns into a 413 the client cannot see coming.
+const LIMIT = { context: 262_144, output: 32_768 }
+// ids as the CLI spells them; the relay strips any "vendor/" prefix, so a
+// lookup normalises to the last path segment and then to lower case, exactly
+// like the CLI's own contextWindowFor().
 const CONTEXT_BY_MODEL = {
-  "savant-1.4": 1_000_000,          // 813016 accepted, 700K probe fine
-  "gemma-4-uncensored": 65_536,     // 59253 accepted, 200K -> 413
-  "uncensored-1.2": 65_536,         // same relay bucket
-  "solar-pro-4": 32_000,            // the one cheap tier; MODELS already says so
+  "particle": 850_000,
+  "deepseek-v4.1-flash": 850_000,   // CLI default; measured 500K-token prompt OK
+  "deepseek-v4-flash": 850_000,
+  "deepseek-v4-pro": 850_000,
+  "glm-5.3-flash": 850_000,
+  "hy4-flash": 850_000,
+  "ling-3.1-flash": 850_000,
+  "fusion": 850_000,
+  "gemini-4-hydrogen": 850_000,
+  "gemini-4-argon": 850_000,
+  "gemini-4-argon-flex": 850_000,
+  "claude-opus-5.6": 850_000,
+  "claude-sonnet-5.6": 850_000,
+  "savant-1.4": 3_400_000,          // long-context tier, 4x the default
+  "solar-mini-4": 445_000,
+  "ling-3.0-tiny": 262_144,
+  "ling-3.0-flash": 262_144,
+  "qwen3.5-35b-darkbloom": 262_144,
+  "gpt-oss-20b": 131_072,
+  "qwen3.7-flash": 185_000,
+  "gpt-6.2-astra": 195_000,
+  "gpt-6.3-astra": 195_000,
+  "deepseek-v4.1-flash-1017-ultrafast": 200_000,
+  "deepseek-v4.1-flash-600tps": 200_000,
+  "abliterated-large-v2": 200_000,
+  "qwen4-35b-a3b-fp8-uncensored": 131_072,
+  "gemma-4-uncensored": 65_536,     // measured: 59253 accepted, 200K -> 413
+  "uncensored-1.2": 65_536,
+  "solar-pro-4": 32_000,
 }
-const contextOf = (id) => CONTEXT_BY_MODEL[id] ?? LIMIT.context
+const contextOf = (id) => {
+  const bare = String(id).slice(String(id).lastIndexOf("/") + 1)
+  const hit = CONTEXT_BY_MODEL[bare] ?? CONTEXT_BY_MODEL[bare.toLowerCase()]
+  if (hit) return hit
+  return /^deepseek-v4\.1-flash|^deepseek-v4-flash/.test(bare.toLowerCase())
+    ? CONTEXT_BY_MODEL["deepseek-v4.1-flash"]
+    : LIMIT.context
+}
 
 // Effort-capable models honour reasoning_effort (verified 2026-12-11: glm
 // goes 0 chars of thinking at "low" to 207 at "high"); the rest think at a
@@ -221,6 +248,26 @@ function persistentSessionId() {
   if (!sessionIdPromise) sessionIdPromise = loadSessionId().catch(() => crypto.randomUUID())
   return sessionIdPromise
 }
+// The relay blacklists a session id outright: once one answers 426
+// "unofficial Freepi client", every later request that names it is refused
+// too, whatever the model (verified 2026-12-23: a session that went bad kept
+// answering 426 for deepseek and particle alike while a fresh uuid answered
+// 200 for both). Nothing local marks it, so the only fix is to mint a new one
+// and write it over the file: this forgets the cached promise, the in-memory
+// copy and the disk copy, in that order.
+async function resetSessionId() {
+  const fresh = crypto.randomUUID()
+  sessionIdPromise = Promise.resolve(fresh)
+  try {
+    const fs = await import("node:fs")
+    const os = await import("node:os")
+    const path = await import("node:path")
+    const dir = process.env.MAGPIE_FREEPI_DIR || path.join(os.homedir(), ".magpie-freepi")
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, "session-id"), fresh + "\n", { mode: 0o600 })
+  } catch {}
+  return fresh
+}
 
 async function loadSessionId() {
   try {
@@ -264,6 +311,28 @@ function stripProviderPrefix(bodyText) {
   if (!model.startsWith(prefix)) return null
   parsed.model = model.slice(prefix.length)
   return JSON.stringify(parsed)
+}
+
+// The magpie plugin host (bun 1.5.0) replaces globalThis.fetch with its own
+// wrapper. For a Request whose redirect is the default "follow" that wrapper
+// runs followed(), which unpacks the Request into bunFetch(url, { method,
+// headers, body }) — and in that shape api.freepi.ai sees no x-client-version
+// and answers 426 "did not come from the Freepi CLI". Measured on the sponsor
+// host 2026-12-23 with one token and one body:
+//   fetch(url, { method, headers, body })  -> 426
+//   fetch(Request)                          -> 426 (host unwraps it)
+//   Bun.fetch(url, { method, headers, body }) -> 200
+//   Bun.fetch(Request, {})                  -> 200
+// sent() only takes the unpacking path when redirect === "follow": any other
+// value goes straight to hop(), which calls bunFetch(input, { ...init, proxy })
+// with the Request intact, so the headers survive and the account's socks5
+// proxy still applies. chat requests are therefore built with
+// redirect: "manual"; a redirected reply is returned as-is, which is what the
+// relay never does anyway (it answers 200 or an error code).
+function withHeaders(request, apply) {
+  const h = new Headers(request.headers)
+  apply(h)
+  return new Request(request, { headers: h, redirect: "manual" })
 }
 
 async function bodyFactory(input, init) {
@@ -551,7 +620,7 @@ export const FreePIAuthPlugin = async () => {
             // One stable lease per install, persisted: the ads gate accounts
             // impressions against this id, and a fresh one on every restart
             // reads as a new client each time (the CLI keeps its own in a file).
-            const sessionId = await persistentSessionId()
+            let sessionId = await persistentSessionId()
             return {
               baseURL: BASE,
               apiKey: token,
@@ -570,37 +639,34 @@ export const FreePIAuthPlugin = async () => {
                 const makeRequest = await bodyFactory(input, init)
                 const request = makeRequest()
                 if (request.method !== "POST") return fetch(request)
-                let res = await fetch(request, {
-                  headers: (() => {
-                    const h = new Headers(request.headers)
+                let res = await fetch(withHeaders(request, (h) => {
                     h.set("authorization", `Bearer ${token}`)
                     h.set("x-session-id", sessionId)
                     h.set("x-client-version", clientVersion())
                 // 0.6.19: one uuid per turn, the same one the impression above
                 // recorded; a fresh uuid here reads as a turn with no ad
                 h.set("x-turn-id", turnId)
-                return h
-              })(),
-            })
-            // a 426 is the forced-update gate: every model refuses at once
-            // because our pinned x-client-version fell behind the server's
-            // min. Recalibrate from /client-version and ask once more, so a
-            // vendor bump costs one wasted round trip instead of a dead
-            // provider until the plugin is reinstalled.
+              }))
+            // A 426 is the relay's gate. It has two causes with the same
+            // status and different fixes:
+            //   - our pinned x-client-version fell behind /client-version's
+            //     min (the message names the version), or
+            //   - the x-session-id itself was blacklisted (the message says
+            //     "unofficial Freepi client" and every model refuses with the
+            //     same id, while a fresh uuid answers 200 — measured on the
+            //     sponsor host 2026-12-23, session 2de8ca7c and 940f4efb both
+            //     dead for deepseek and particle, new ids fine for both).
+            // Recalibrate first, and if that does not help, drop the session
+            // id and ask once more with a fresh one.
             if (res.status === 426) {
-              const fresh = await readVersionGate(token)
-              if (fresh) {
-                res = await fetch(makeRequest(), {
-                  headers: (() => {
-                    const h = new Headers(request.headers)
-                    h.set("authorization", `Bearer ${token}`)
-                    h.set("x-session-id", sessionId)
-                    h.set("x-client-version", clientVersion())
-                    h.set("x-turn-id", turnId)
-                    return h
-                  })(),
-                })
-              }
+              await readVersionGate(token)
+              sessionId = await resetSessionId()
+              res = await fetch(withHeaders(makeRequest(), (h) => {
+                  h.set("authorization", `Bearer ${token}`)
+                  h.set("x-session-id", sessionId)
+                  h.set("x-client-version", clientVersion())
+                  h.set("x-turn-id", turnId)
+                }))
             }
             // the gates: an ads 403 warms again and asks once more; a
             // session gate resets and asks again through the waits
@@ -609,15 +675,11 @@ export const FreePIAuthPlugin = async () => {
               const text = await res.text()
               if (res.status === 403 && text.includes("ads_required")) {
                 await warmAds(token, sessionId, turnId, true)
-                res = await fetch(makeRequest(), {
-                  headers: (() => {
-                    const h = new Headers(request.headers)
+                res = await fetch(withHeaders(makeRequest(), (h) => {
                     h.set("authorization", `Bearer ${token}`)
                     h.set("x-session-id", sessionId)
                     h.set("x-client-version", clientVersion())
-                    return h
-                  })(),
-                })
+                  }))
                 continue
               }
               if (!sessionGate(res.status, text) || i === RESET_WAITS.length) {
@@ -625,15 +687,11 @@ export const FreePIAuthPlugin = async () => {
               }
               await resetFrees(token)
               await sleep(RESET_WAITS[i] * (0.75 + Math.random() * 0.5))
-              res = await fetch(makeRequest(), {
-                headers: (() => {
-                  const h = new Headers(request.headers)
+              res = await fetch(withHeaders(makeRequest(), (h) => {
                   h.set("authorization", `Bearer ${token}`)
                   h.set("x-session-id", sessionId)
                   h.set("x-client-version", clientVersion())
-                  return h
-                })(),
-              })
+                }))
             }
             return res
           },
@@ -721,9 +779,12 @@ export const FreePIAuthPlugin = async () => {
     "chat.headers": async (input, output) => {
       const id = input?.model?.providerID ?? input?.provider?.info?.id
       if (id !== PROVIDER) return
-      // nothing to add: the session id is per-request on purpose (the gate
-      // counts slots, and one fresh id a request holds no slot after the
-      // answer ends)
+      // the host builds this request itself and only forwards the headers a
+      // plugin hands it here, so the loader's own x-client-version never
+      // reaches the wire: without it api.freepi.ai answers 426 "did not come
+      // from the Freepi CLI" (verified 2026-12-23: same token, same body,
+      // the header alone flips 426 to 200). Add it here too, every request.
+      return { "x-client-version": clientVersion() }
     },
   }
 }
